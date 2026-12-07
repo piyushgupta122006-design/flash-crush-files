@@ -272,9 +272,10 @@ function sampleBackgroundColor(canvas, bbox) {
       const pixel = ctx.getImageData(sx, sy, 1, 1).data;
       const [r, g, b, a] = pixel;
 
-      // Guard: Must be opaque and not dark (r, g, b >= 180).
-      // Dark/transparent indicates text glyph edge or shadow.
-      if (a >= 200 && (r >= 180 || g >= 180 || b >= 180)) {
+      // Guard: Must be opaque, bright enough in perceived luminance, and not heavily saturated/dark
+      // Preserves light grey and pastel header/row tints (e.g., light blue) while rejecting borders.
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (a >= 200 && luma >= 195 && Math.min(r, g, b) >= 165) {
         return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`;
       }
     }
@@ -2019,6 +2020,45 @@ function PDFPageView({
       }
 
       // Vertical Paragraph Clustering: Group consecutive lines into unified ParagraphBlocks
+      const STOPWORD_BIGRAMS = new Set([
+        "for the",
+        "and the",
+        "with the",
+        "from the",
+        "that the",
+        "into the",
+      ]);
+
+      const isTableLikeLine = (str) => {
+        const trimmed = (str || "").trim();
+        if (!trimmed) return false;
+        if (/[|\t]|\s{3,}/.test(trimmed)) return true;
+
+        const dateMatches = trimmed.match(
+          /\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[/-]\d{2,4}|\d{1,2}[/-](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[/-]\d{2,4}|(?:0?[1-9]|1[0-2])[/-](?:19|20)\d{2}|(?:0[1-9]|1[0-2])20\d{2}|20\d{2})\b/gi
+        );
+        const currencyMatches = trimmed.match(
+          /(?:₹|Rs\.?|INR|\$|€|£)\s*\d|\b\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?\b|\b\d+\.\d{2}\b/gi
+        );
+        const tokenCount = (dateMatches?.length || 0) + (currencyMatches?.length || 0);
+        if (tokenCount >= 2) return true;
+
+        return tokenCount === 1 && trimmed.length <= 42 && !/[.?!]$/.test(trimmed);
+      };
+
+      const hasRepeatedPrefix = (a, b) => {
+        const p1 = (a || "").trim().toLowerCase();
+        const p2 = (b || "").trim().toLowerCase();
+        if (Math.min(p1.length, p2.length) >= 14 && p1.slice(0, 14) === p2.slice(0, 14)) {
+          return true;
+        }
+        const w1 = p1.split(/\s+/);
+        const w2 = p2.split(/\s+/);
+        if (w1.length < 2 || w2.length < 2) return false;
+        if (STOPWORD_BIGRAMS.has(`${w1[0]} ${w1[1]}`)) return false;
+        return w1[0] === w2[0] && w1[1] === w2[1] && w1[0].length + w1[1].length >= 6;
+      };
+
       const clustered = [];
       for (const line of merged) {
         if (!clustered.length) {
@@ -2053,13 +2093,19 @@ function PDFPageView({
         const marginMatch = Math.abs(lastBlock.x - line.x) < Math.max(32, lastBlock.fontSize * 3);
         const isListMarker = /^\s*(\d+[\.\)]|[•\-\*\u2022])\s+/.test(line.str);
 
+        const isTableRowBoundary =
+          isTableLikeLine(prevLine.str) ||
+          isTableLikeLine(line.str) ||
+          hasRepeatedPrefix(prevLine.str, line.str);
+
         const isParagraphContinuation =
           fontMatch &&
           marginMatch &&
           !isListMarker &&
+          !isTableRowBoundary &&
           prevLine.width > 180 &&
           gapY >= -4 &&
-          gapY < lastBlock.fontSize * 1.5;
+          gapY <= line.height * 0.65;
 
         if (isParagraphContinuation) {
           lastBlock.lines.push(line);
